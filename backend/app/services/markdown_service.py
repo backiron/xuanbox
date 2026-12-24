@@ -20,7 +20,13 @@ from app.models.user import User
 from app.services.audit_service import write_audit_log
 from app.services.document_intelligence_service import chunk_text
 from app.services.encryption_service import encrypt_bytes, generate_file_key, wrap_file_key
-from app.services.file_service import create_encrypted_asset_from_bytes, decrypt_file_asset, ensure_storage_quota, get_owned_file
+from app.services.file_service import (
+    create_encrypted_asset_from_bytes,
+    decrypt_file_asset,
+    ensure_no_reauth_needed,
+    ensure_storage_quota,
+    get_owned_file,
+)
 from app.services.storage_service import delete_physical_file, encrypted_file_path, save_encrypted_file
 
 MARKDOWN_EXTENSIONS = {"md", "markdown"}
@@ -77,6 +83,7 @@ def _decode(plain_bytes: bytes) -> tuple[str, bool]:
 
 async def _markdown_file(db: AsyncSession, user: User, file_id: UUID) -> FileAsset:
     file_asset = await get_owned_file(db, user, file_id)
+    await ensure_no_reauth_needed(db, user, file_id)
     if not is_markdown_file(file_asset):
         raise AppError("not_markdown", "Only .md files can be opened in the editor", 400)
     return file_asset

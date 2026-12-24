@@ -47,6 +47,7 @@ services:
       REDIS_URL: redis://xuanbox-redis:6379/0
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
       MASTER_KEY: ${MASTER_KEY:?MASTER_KEY is required}
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
       STORAGE_ROOT: /data/xuanbox/storage
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:15173}
       CORS_ALLOW_ORIGIN_REGEX: ${CORS_ALLOW_ORIGIN_REGEX:-}

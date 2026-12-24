@@ -22,7 +22,7 @@ from app.services.encryption_service import (
     unwrap_file_key,
     wrap_file_key,
 )
-from app.services.vault_scope import is_vault_file, vault_file_ids
+from app.services.vault_scope import is_reauth_file, is_vault_file, vault_file_ids
 from app.services.storage_service import (
     delete_physical_file,
     encrypted_derivative_path,
@@ -205,8 +205,15 @@ async def get_owned_file(
     return file_asset
 
 
+async def ensure_no_reauth_needed(db: AsyncSession, owner: User, file_id: UUID) -> None:
+    """Refuse to hand out the bytes of a "high sensitive" document outside its own password-checked route."""
+    if await is_reauth_file(db, owner.id, file_id):
+        raise AppError("document_reauth_required", "Open this file from Documents and confirm your password", 403)
+
+
 async def decrypt_owned_file(db: AsyncSession, owner: User, file_id: UUID) -> tuple[FileAsset, bytes]:
     file_asset = await get_owned_file(db, owner, file_id)
+    await ensure_no_reauth_needed(db, owner, file_id)
     plain_bytes = decrypt_file_asset(file_asset)
     await write_audit_log(db, action="file.download", actor_user_id=owner.id, target_type="file", target_id=str(file_id))
     await db.commit()

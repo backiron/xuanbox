@@ -48,6 +48,7 @@ WS_MAX_LIFETIME_SECONDS = 30 * 60
 class DropActor:
     user: User
     device_id: UUID | None
+    session_id: UUID | None = None
 
 
 async def get_drop_actor(
@@ -59,7 +60,7 @@ async def get_drop_actor(
     auth_session = await session.get(AuthSession, UUID(session_id)) if session_id else None
     if auth_session is None or auth_session.owner_id != user.id or not auth_session.is_active or auth_session.revoked_at is not None:
         raise AppError("session_revoked", "This session has been signed out", 401)
-    return DropActor(user=user, device_id=auth_session.device_id)
+    return DropActor(user=user, device_id=auth_session.device_id, session_id=auth_session.id)
 
 
 # ---------------------------------------------------------------- devices
@@ -265,7 +266,7 @@ async def download_message_endpoint(message_id: UUID, actor: DropActor = Depends
 
 @router.post("/messages/{message_id}/download-link")
 async def download_link_endpoint(message_id: UUID, actor: DropActor = Depends(get_drop_actor), session: AsyncSession = Depends(get_session)) -> dict:
-    token = await drop_service.create_download_link(session, actor.user, message_id)
+    token = await drop_service.create_download_link(session, actor.user, message_id, session_id=actor.session_id)
     return success_response({"url": f"/api/v1/drop/messages/{message_id}/file?token={token}", "expires_in_seconds": drop_service.DOWNLOAD_LINK_SECONDS})
 
 

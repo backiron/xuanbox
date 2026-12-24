@@ -326,6 +326,8 @@
       registerTab: 'Register',
       inviteTab: 'Invite',
       bootstrapTab: 'Bootstrap',
+      setupToken: 'Setup token',
+      setupTokenHint: 'The BOOTSTRAP_TOKEN value set on the server. It is needed only once, to create the first owner.',
       loginTitle: 'Sign in',
       registerTitle: 'Create account',
       inviteTitle: 'Register by invite',

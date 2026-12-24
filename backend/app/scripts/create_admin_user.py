@@ -1,10 +1,13 @@
 import asyncio
 import os
 
-from sqlalchemy import select
+from datetime import UTC, datetime
+
+from sqlalchemy import select, update
 
 from app.core.database import AsyncSessionLocal
 from app.core.security import hash_password
+from app.models.auth_session import AuthSession
 from app.models.user import User
 from app.services.audit_service import write_audit_log
 
@@ -26,6 +29,12 @@ async def main() -> None:
             existing.storage_limit_bytes = None
             user = existing
             action = "admin.bootstrap.reset"
+            # A reset usually means the old password may be known to someone else: end every session it opened.
+            await db.execute(
+                update(AuthSession)
+                .where(AuthSession.owner_id == existing.id, AuthSession.is_active.is_(True))
+                .values(is_active=False, revoked_at=datetime.now(UTC))
+            )
         else:
             user = User(
                 username=username,

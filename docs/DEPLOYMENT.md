@@ -50,7 +50,11 @@ curl http://127.0.0.1:15173/api/v1/health
 
 ## First Admin Account
 
-Create the first owner/admin account through the bootstrap flow or with the provided script in a controlled shell. Change the password immediately after deployment.
+On a fresh install the sign-in page offers a "Bootstrap" tab that creates the first owner. With `DEBUG=false` it asks for a setup token: set `BOOTSTRAP_TOKEN` (16 characters or more) in `.env` before the first start and type the same value into the form. Without a token the form is refused, so nobody who reaches the server first can claim it. Remove `BOOTSTRAP_TOKEN` from `.env` once the owner exists.
+
+Alternatively create the owner in a controlled shell with `python -m app.scripts.create_admin_user` (`ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_EMAIL`).
+
+The server does not start with `DEBUG=false` while `JWT_SECRET_KEY` or `MASTER_KEY` still hold a placeholder value from this repository.
 
 Do not document real production credentials in issues, screenshots, commit messages, or deployment notes.
 

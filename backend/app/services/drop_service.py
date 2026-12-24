@@ -587,15 +587,18 @@ async def download_message_file(db: AsyncSession, user: User, message_id: UUID) 
     return message, iter_message_plaintext(message)
 
 
-async def create_download_link(db: AsyncSession, user: User, message_id: UUID) -> str:
-    """A short-lived link for one file, so browsers download large files natively, streamed to disk."""
+async def create_download_link(db: AsyncSession, user: User, message_id: UUID, *, session_id: UUID | None = None) -> str:
+    """A short-lived link for one file, so browsers download large files natively, streamed to disk.
+
+    The link carries the session that asked for it and stops working when that session is signed out.
+    """
     from app.core.security import create_access_token
 
     message = await _get_member_message(db, user, message_id)
-    return create_access_token(
-        str(user.id),
-        {"type": "drop_download", "message_id": str(message.id), "exp": int((_now() + timedelta(seconds=DOWNLOAD_LINK_SECONDS)).timestamp())},
-    )
+    claims = {"type": "drop_download", "message_id": str(message.id), "exp": int((_now() + timedelta(seconds=DOWNLOAD_LINK_SECONDS)).timestamp())}
+    if session_id is not None:
+        claims["session_id"] = str(session_id)
+    return create_access_token(str(user.id), claims)
 
 
 async def download_with_token(db: AsyncSession, message_id: UUID, token: str) -> tuple[DropMessage, Iterator[bytes]]:
@@ -606,6 +609,12 @@ async def download_with_token(db: AsyncSession, message_id: UUID, token: str) ->
         raise AppError("invalid_download_link", "This download link is invalid or has expired", 403)
     user = await db.get(User, UUID(payload["sub"]))
     if user is None or user.status != "active":
+        raise AppError("invalid_download_link", "This download link is invalid or has expired", 403)
+    from app.models.auth_session import AuthSession
+
+    session_id = payload.get("session_id")
+    auth_session = await db.get(AuthSession, UUID(session_id)) if session_id else None
+    if auth_session is None or auth_session.owner_id != user.id or not auth_session.is_active or auth_session.revoked_at is not None:
         raise AppError("invalid_download_link", "This download link is invalid or has expired", 403)
     return await download_message_file(db, user, message_id)
 

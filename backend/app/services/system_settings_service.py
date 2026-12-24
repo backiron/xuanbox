@@ -1,6 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.errors import AppError
 from app.models.system_setting import SystemSetting
 from app.models.user import User
@@ -64,6 +65,7 @@ async def get_public_auth_settings(db: AsyncSession) -> dict:
         "open_registration_enabled": mode == REGISTRATION_OPEN,
         "invite_registration_enabled": mode == REGISTRATION_INVITE_ONLY,
         "bootstrap_available": user_count is None,
+        "bootstrap_token_required": settings.BOOTSTRAP_TOKEN is not None or not settings.DEBUG,
     }
 
 

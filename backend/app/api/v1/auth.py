@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dependencies import get_current_user, get_session
+from app.core.dependencies import get_current_user, get_current_user_payload, get_session
 from app.core.responses import success_response
 from app.core.security import hash_password, verify_password
 from app.models.user import User
@@ -98,9 +98,10 @@ async def refresh(
 async def logout(
     payload: RefreshTokenRequest | None = None,
     session: AsyncSession = Depends(get_session),
-    current_user: User = Depends(get_current_user),
+    current: tuple[User, dict] = Depends(get_current_user_payload),
 ) -> dict:
-    await auth_service.logout(session, payload.refresh_token if payload else None, current_user)
+    current_user, token_payload = current
+    await auth_service.logout(session, payload.refresh_token if payload else None, current_user, session_id=token_payload.get("session_id"))
     return success_response(message="logged out")
 
 

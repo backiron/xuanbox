@@ -42,7 +42,7 @@ def server():
 @pytest.fixture(scope="session")
 def open_registration(server):
     owner = {"username": "owner", "email": "owner@example.com", "password": "owner-password-123"}
-    response = httpx.post(f"{server}/auth/bootstrap-owner", json=owner)
+    response = httpx.post(f"{server}/auth/bootstrap-owner", json={**owner, "bootstrap_token": os.environ.get("BOOTSTRAP_TOKEN")})
     if response.status_code == 200:
         token = response.json()["data"]["access_token"]
     else:

@@ -90,6 +90,14 @@ async def bootstrap_owner(db: AsyncSession, payload: BootstrapOwnerRequest, requ
     user_count = await db.scalar(select(func.count(User.id)))
     if user_count:
         raise AppError("bootstrap_closed", "Owner bootstrap is only available before the first user exists", 403)
+    # On a fresh install the first visitor would otherwise become the owner.
+    await guard((f"bootstrap-ip:{client_ip(request) or 'unknown'}", 10), message="Too many attempts. Try again later.")
+    expected = settings.BOOTSTRAP_TOKEN
+    if expected is None and not settings.DEBUG:
+        raise AppError("bootstrap_token_not_configured", "Set BOOTSTRAP_TOKEN on the server, or create the owner with app.scripts.create_admin_user", 403)
+    if expected is not None and not secrets.compare_digest((payload.bootstrap_token or "").encode(), expected.encode()):
+        await count_failure(f"bootstrap-ip:{client_ip(request) or 'unknown'}", 900)
+        raise AppError("bootstrap_token_invalid", "The setup token is wrong", 403)
 
     owner = User(
         username=payload.username,
@@ -257,9 +265,14 @@ async def refresh(db: AsyncSession, refresh_token: str) -> TokenPair:
     return build_token_pair(user, auth_session.id, new_refresh_token, auth_session.client_type)
 
 
-async def logout(db: AsyncSession, refresh_token: str | None, user: User) -> None:
+async def logout(db: AsyncSession, refresh_token: str | None, user: User, *, session_id: str | None = None) -> None:
+    """Ends the session the request was made with, and the one the refresh token belongs to if that differs."""
+    targets = []
+    if session_id:
+        targets.append(await db.get(AuthSession, UUID(session_id)))
     if refresh_token:
-        auth_session = await db.scalar(select(AuthSession).where(AuthSession.refresh_token_hash == hash_token(refresh_token)))
+        targets.append(await db.scalar(select(AuthSession).where(AuthSession.refresh_token_hash == hash_token(refresh_token))))
+    for auth_session in targets:
         if auth_session and auth_session.owner_id == user.id:
             auth_session.is_active = False
             auth_session.revoked_at = datetime.now(UTC)

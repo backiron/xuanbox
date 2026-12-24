@@ -34,7 +34,23 @@ def vault_file_ids(owner_id: UUID):
     )
 
 
+REAUTH_LEVEL = "high_sensitive"
+
+
 async def is_vault_file(db: AsyncSession, owner_id: UUID, file_id: UUID) -> bool:
+    return await _belongs_to_document_at(db, owner_id, file_id, VAULT_LEVEL)
+
+
+async def is_reauth_file(db: AsyncSession, owner_id: UUID, file_id: UUID) -> bool:
+    """True for the file of a "high sensitive" document, and for a thumbnail or preview made from it.
+
+    Such a document opens only after the account password is typed again, so its bytes must not be
+    reachable through the plain file and photo downloads either.
+    """
+    return await _belongs_to_document_at(db, owner_id, file_id, REAUTH_LEVEL)
+
+
+async def _belongs_to_document_at(db: AsyncSession, owner_id: UUID, file_id: UUID, level: str) -> bool:
     source_file_id = await db.scalar(
         select(PhotoAsset.file_id)
         .where(PhotoAsset.owner_id == owner_id, or_(PhotoAsset.thumbnail_file_id == file_id, PhotoAsset.preview_file_id == file_id))
@@ -43,7 +59,7 @@ async def is_vault_file(db: AsyncSession, owner_id: UUID, file_id: UUID) -> bool
     candidates = [file_id] + ([source_file_id] if source_file_id else [])
     hit = await db.scalar(
         select(DocumentAsset.id)
-        .where(DocumentAsset.owner_id == owner_id, DocumentAsset.security_level == VAULT_LEVEL, DocumentAsset.file_id.in_(candidates))
+        .where(DocumentAsset.owner_id == owner_id, DocumentAsset.security_level == level, DocumentAsset.file_id.in_(candidates))
         .limit(1)
     )
     return hit is not None

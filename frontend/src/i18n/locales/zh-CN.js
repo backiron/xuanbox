@@ -326,6 +326,8 @@
       registerTab: '注册',
       inviteTab: '邀请码',
       bootstrapTab: '管理员引导',
+      setupToken: '安装口令',
+      setupTokenHint: '服务器上设置的 BOOTSTRAP_TOKEN 的值。只在创建首位管理员时用一次。',
       loginTitle: '登录',
       registerTitle: '创建账号',
       inviteTitle: '邀请码注册',

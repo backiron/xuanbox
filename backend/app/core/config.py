@@ -1,7 +1,21 @@
 from functools import cached_property
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# Values that ship in this repository; anyone can read them, so they must never protect real data.
+PLACEHOLDER_SECRETS = frozenset(
+    {
+        "change-me-in-production",
+        "dev-only-change-this-jwt-secret",
+        "dev-only-change-this-master-key",
+        "replace-with-a-long-random-jwt-secret",
+        "replace-with-a-long-random-master-key",
+        "change-this-jwt-secret-at-least-32-characters",
+        "change-this-master-key-at-least-24-characters",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -32,6 +46,10 @@ class Settings(BaseSettings):
         min_length=24,
     )
     BACKUP_SCHEDULE_HOURS: int = Field(default=24, ge=0)
+    # Creating the first owner account on a fresh install needs this token (sent from the sign-in page).
+    # Without it the bootstrap form only works in DEBUG, so a new server on the internet cannot be claimed
+    # by whoever opens it first.
+    BOOTSTRAP_TOKEN: str | None = Field(default=None, min_length=16)
 
     REGISTRATIONS_PER_IP_PER_HOUR: int = Field(default=5, ge=1)
 
@@ -87,6 +105,21 @@ class Settings(BaseSettings):
         if value is None:
             return None
         return value.strip() or None
+
+    @field_validator("BOOTSTRAP_TOKEN", mode="before")
+    @classmethod
+    def blank_bootstrap_token_is_unset(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
+
+    @model_validator(mode="after")
+    def refuse_placeholder_secrets(self) -> "Settings":
+        """Outside DEBUG, never start with a secret copied from the code, a compose default or an example file."""
+        if self.DEBUG:
+            return self
+        for name in ("JWT_SECRET_KEY", "MASTER_KEY"):
+            if getattr(self, name) in PLACEHOLDER_SECRETS:
+                raise ValueError(f"{name} is still a placeholder value. Set a long random value before starting with DEBUG=false.")
+        return self
 
     @cached_property
     def database_url(self) -> str:

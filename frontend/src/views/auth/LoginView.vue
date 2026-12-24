@@ -20,8 +20,8 @@ const loading = ref(false)
 const loginForm = reactive({ username_or_email: '', password: '' })
 const registerForm = reactive({ username: '', email: '', password: '', display_name: '' })
 const inviteForm = reactive({ invite_code: '', username: '', email: '', password: '', display_name: '' })
-const ownerForm = reactive({ username: '', email: '', password: '', display_name: '' })
-const authSettings = ref({ open_registration_enabled: false, invite_registration_enabled: false, bootstrap_available: false })
+const ownerForm = reactive({ username: '', email: '', password: '', display_name: '', bootstrap_token: '' })
+const authSettings = ref({ open_registration_enabled: false, invite_registration_enabled: false, bootstrap_available: false, bootstrap_token_required: false })
 
 const modeTitle = computed(() => ({
   login: t('pages.auth.loginTitle'),
@@ -167,6 +167,11 @@ onMounted(async () => {
         <label>{{ t('pages.auth.email') }} <input v-model="ownerForm.email" type="email" required /></label>
         <label>{{ t('pages.auth.displayName') }} <input v-model="ownerForm.display_name" /></label>
         <label>{{ t('pages.auth.password') }} <input v-model="ownerForm.password" type="password" minlength="10" required /></label>
+        <label v-if="authSettings.bootstrap_token_required">
+          {{ t('pages.auth.setupToken') }}
+          <input v-model="ownerForm.bootstrap_token" type="password" autocomplete="off" required />
+          <small>{{ t('pages.auth.setupTokenHint') }}</small>
+        </label>
       </template>
 
       <p v-if="error" class="xb-form-error">{{ error }}</p>

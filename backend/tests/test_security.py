@@ -156,6 +156,106 @@ def test_warranty_dates_are_computed_in_code(text, purchase, ai_value, expected)
     assert refined["warranty_until"] == expected
 
 
+# ---------------------------------------------------------------- hardening (2026-12)
+
+
+def test_high_sensitive_document_is_not_downloadable_as_a_plain_file(make_user):
+    device = make_user("hs")
+    file_id = upload_file(device, b"passport scan")
+    document = device.data(device.post(f"/documents/from-file/{file_id}", json={"title": "Passport", "security_level": "high_sensitive"}))
+
+    plain = device.get(f"/files/{file_id}/download")
+    assert plain.status_code == 403 and plain.json()["error_code"] == "document_reauth_required"
+    assert device.get(f"/documents/{document['id']}/download").status_code == 403
+    confirmed = device.get(f"/documents/{document['id']}/download", headers={"X-Document-Password": device.password})
+    assert confirmed.status_code == 200 and confirmed.content == b"passport scan"
+
+    ordinary = upload_file(device, b"shopping list")
+    assert device.get(f"/files/{ordinary}/download").status_code == 200
+
+
+def test_logout_without_refresh_token_ends_the_session(make_user):
+    device = make_user("lo")
+    other = device.another_device("second")
+    assert other.get("/auth/me").status_code == 200
+    assert other.post("/auth/logout").status_code == 200
+    assert other.get("/auth/me").status_code == 401
+    assert device.get("/auth/me").status_code == 200
+
+
+def test_download_link_dies_with_the_session_that_made_it(make_user):
+    device = make_user("dl")
+    other = device.another_device("second")
+    thread = next(item for item in device.data(device.get("/drop/threads")) if item["kind"] == "self")["id"]
+    message = device.data(device.post(f"/drop/threads/{thread}/files", files={"file": ("a.txt", b"for my other device", "text/plain")}))
+    root = BASE_URL.removesuffix("/api/v1")
+
+    link = other.data(other.post(f"/drop/messages/{message['id']}/download-link"))["url"]
+    assert httpx.get(f"{root}{link}").content == b"for my other device"
+    other.post("/auth/logout")
+    assert httpx.get(f"{root}{link}").status_code == 403
+
+
+def test_admin_reset_script_signs_the_account_out(server):
+    import secrets as random
+
+    name = f"reset{random.token_hex(4)}"
+    env = {**os.environ, "ADMIN_USERNAME": name, "ADMIN_EMAIL": f"{name}@example.com", "ADMIN_PASSWORD": "first-password-123"}
+    run = lambda: subprocess.run([sys.executable, "-m", "app.scripts.create_admin_user"], env=env, capture_output=True, text=True, timeout=60)  # noqa: E731
+    created = run()
+    assert created.returncode == 0, created.stderr
+    headers = admin_headers({"username_or_email": name, "password": "first-password-123"})
+    assert httpx.get(f"{BASE_URL}/admin/users", headers=headers).status_code == 200
+
+    env["ADMIN_PASSWORD"] = "second-password-456"
+    reset = run()
+    assert reset.returncode == 0, reset.stderr
+    assert httpx.get(f"{BASE_URL}/admin/users", headers=headers).status_code == 401
+    assert httpx.get(f"{BASE_URL}/admin/users", headers=admin_headers({"username_or_email": name, "password": "second-password-456"})).status_code == 200
+
+
+def test_placeholder_secrets_are_refused_outside_debug():
+    from app.core.config import PLACEHOLDER_SECRETS, Settings
+
+    good = {"JWT_SECRET_KEY": "a-real-random-jwt-secret-0123456789", "MASTER_KEY": "a-real-random-master-key-0123456789"}
+    Settings(DEBUG=False, **good)
+    for name in good:
+        for placeholder in PLACEHOLDER_SECRETS:
+            if len(placeholder) < 24:
+                continue
+            with pytest.raises(ValueError):
+                Settings(DEBUG=False, **{**good, name: placeholder})
+            Settings(DEBUG=True, **{**good, name: placeholder})
+    assert Settings(DEBUG=False, BOOTSTRAP_TOKEN="  ", **good).BOOTSTRAP_TOKEN is None
+
+
+def test_first_owner_needs_the_setup_token(server):
+    import asyncio
+
+    from app.core.errors import AppError
+    from app.schemas.auth import BootstrapOwnerRequest
+    from app.services import auth_service
+
+    assert httpx.get(f"{BASE_URL}/auth/registration-settings").json()["data"]["bootstrap_token_required"] is True
+
+    class EmptyDatabase:
+        async def scalar(self, *_):
+            return 0
+
+    request = SimpleNamespace(client=SimpleNamespace(host="203.0.113.9"), headers={})
+    payload = {"username": "intruder", "email": "intruder@example.com", "password": "intruder-password-1"}
+    for token in (None, "not-the-token-0123456789"):
+        with pytest.raises(AppError) as refused:
+            asyncio.run(auth_service.bootstrap_owner(EmptyDatabase(), BootstrapOwnerRequest(**payload, bootstrap_token=token), request))
+        assert refused.value.error_code == "bootstrap_token_invalid"
+
+
+def test_health_reports_whether_stored_keys_open(make_user):
+    upload_file(make_user("he"), b"anything")
+    health = httpx.get(f"{BASE_URL}/health").json()["data"]
+    assert health["encryption"] == "ok" and health["status"] == "ok"
+
+
 # ---------------------------------------------------------------- backups (last: restores the database)
 
 

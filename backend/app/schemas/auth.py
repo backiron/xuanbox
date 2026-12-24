@@ -8,6 +8,7 @@ class BootstrapOwnerRequest(BaseModel):
     display_name: str | None = Field(default=None, max_length=120)
     device_name: str | None = Field(default=None, max_length=120)
     device_key: str | None = Field(default=None, min_length=16, max_length=128)
+    bootstrap_token: str | None = Field(default=None, max_length=256)
 
 
 class InviteRegisterRequest(BaseModel):
