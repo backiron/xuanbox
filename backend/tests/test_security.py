@@ -183,6 +183,18 @@ def test_logout_without_refresh_token_ends_the_session(make_user):
     assert device.get("/auth/me").status_code == 200
 
 
+def test_logout_with_an_outdated_refresh_token_still_ends_the_session(make_user):
+    """The page may send the refresh token it got at sign-in, after that token has been exchanged."""
+    device = make_user("ls").another_device("tab")
+    first = device.tokens["refresh_token"]
+    current = httpx.post(f"{BASE_URL}/auth/refresh", json={"refresh_token": first}).json()["data"]
+    headers = {"Authorization": f"Bearer {current['access_token']}"}
+
+    assert httpx.post(f"{BASE_URL}/auth/logout", json={"refresh_token": first}, headers=headers).status_code == 200
+    assert httpx.get(f"{BASE_URL}/auth/me", headers=headers).status_code == 401
+    assert httpx.post(f"{BASE_URL}/auth/refresh", json={"refresh_token": current["refresh_token"]}).status_code == 401
+
+
 def test_download_link_dies_with_the_session_that_made_it(make_user):
     device = make_user("dl")
     other = device.another_device("second")
