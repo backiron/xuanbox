@@ -19,6 +19,16 @@ from app.services.backup_crypto import ENCRYPTED_SUFFIX, encrypt_file
 BACKUP_KEEP = 7
 
 
+# Everything under STORAGE_ROOT that a restore needs. XuanDrop attachments are included so that messages
+# restored from the database still open; half-received uploads (_uploads) are not worth keeping.
+BACKUP_STORAGE_DIRS = ("encrypted_files", "encrypted_thumbnails", "encrypted_previews", "encrypted_drop")
+BACKUP_SKIPPED_PARTS = {"_uploads"}
+
+
+def _skip_unfinished_uploads(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    return None if BACKUP_SKIPPED_PARTS.intersection(Path(member.name).parts) else member
+
+
 def backup_tables() -> list[str]:
     """Every application table in foreign-key order, so a new model can never be left out of backups."""
     import app.models  # noqa: F401  registers all models on Base.metadata
@@ -116,10 +126,10 @@ async def _write_backup_archive(db: AsyncSession, task: BackupTask) -> tuple[Pat
             archive.add(tmp_path / "database_export.json", arcname="database_export.json")
             archive.add(config_dir, arcname="config")
             storage_root = Path(settings.STORAGE_ROOT)
-            for dirname in ("encrypted_files", "encrypted_thumbnails", "encrypted_previews"):
+            for dirname in BACKUP_STORAGE_DIRS:
                 path = storage_root / dirname
                 if path.exists():
-                    archive.add(path, arcname=dirname)
+                    archive.add(path, arcname=dirname, filter=_skip_unfinished_uploads)
         # The database export holds password hashes, OCR text and wrapped file keys: never store it in clear.
         encrypt_file(plain_archive, archive_path)
         return archive_path, manifest

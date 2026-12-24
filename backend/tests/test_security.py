@@ -166,6 +166,16 @@ def test_backups_are_encrypted_complete_pruned_and_restorable(make_user):
     owner = admin_headers()
     device = make_user("bk")
     upload_file(device, b"backup me please")
+    # A parent renamed after its child exists is stored after the child; the restore must still put it first.
+    parent = device.data(device.post("/folders", json={"name": "parent"}))
+    child = device.data(device.post("/folders", json={"name": "child", "parent_id": parent["id"]}))
+    device.data(device.patch(f"/folders/{parent['id']}", json={"name": "parent renamed"}))
+    # XuanDrop attachments live outside encrypted_files; a restored message must still open.
+    drop_thread = next(thread for thread in device.data(device.get("/drop/threads")) if thread["kind"] == "self")["id"]
+    drop_message = device.data(device.post(f"/drop/threads/{drop_thread}/files", files={"file": ("note.txt", b"sent to myself", "text/plain")}))
+    unfinished = Path(os.environ["STORAGE_ROOT"]) / "encrypted_drop" / "_uploads" / "half-received.part"
+    unfinished.parent.mkdir(parents=True, exist_ok=True)
+    unfinished.write_bytes(b"x" * 16)
     users_before = len(httpx.get(f"{BASE_URL}/admin/users", headers=owner).json()["data"])
 
     for _ in range(BACKUP_KEEP + 1):
@@ -189,6 +199,8 @@ def test_backups_are_encrypted_complete_pruned_and_restorable(make_user):
         export = archive.extractfile("database_export.json").read()
     plain.unlink()
     assert "encrypted_files" in names
+    assert any(name.startswith("encrypted_drop/") for name in names)
+    assert not any("_uploads" in name for name in names)
     for table in ("drop_messages", "inbox_items", "system_settings", "messages", "document_profiles"):
         assert f'"{table}"'.encode() in export, table
     assert set(backup_tables()) >= {"users", "drop_contacts", "document_text_chunks"}
@@ -209,3 +221,70 @@ def test_backups_are_encrypted_complete_pruned_and_restorable(make_user):
     device.login()
     files_after = device.data(device.get("/files"))
     assert any(item["original_filename"] == "secret.txt" for item in files_after)
+    folders_after = {item["id"]: item for item in device.data(device.get("/folders")) + device.data(device.get("/folders", params={"parent_id": parent["id"]}))}
+    assert folders_after[parent["id"]]["name"] == "parent renamed"
+    assert folders_after[child["id"]]["parent_id"] == parent["id"]
+    restored_attachment = device.get(f"/drop/messages/{drop_message['id']}/download")
+    assert restored_attachment.status_code == 200 and restored_attachment.content == b"sent to myself"
+
+
+def test_failed_restore_leaves_database_and_files_as_they_were(make_user):
+    import json
+
+    from app.services.backup_crypto import decrypt_file
+
+    owner = admin_headers()
+    device = make_user("fr")
+    file_id = upload_file(device, b"still here after a failed restore")
+    backup = httpx.post(f"{BASE_URL}/admin/backups", headers=owner, timeout=60).json()["data"]
+    assert backup["status"] == "completed", backup
+    later_file_id = upload_file(device, b"uploaded after the backup")
+
+    storage_root = Path(os.environ["STORAGE_ROOT"])
+    work = storage_root / "broken-restore"
+    work.mkdir(exist_ok=True)
+    plain = work / "plain.tar.gz"
+    decrypt_file(Path(backup["backup_path"]), plain)
+    with tarfile.open(plain, "r:gz") as archive:
+        archive.extractall(work / "content")
+    export_path = work / "content" / "database_export.json"
+    export = json.loads(export_path.read_text(encoding="utf-8"))
+    orphan = dict(export["folders"][0]) if export["folders"] else None
+    assert orphan is not None
+    orphan["id"] = "00000000-0000-4000-8000-000000000001"
+    orphan["owner_id"] = "00000000-0000-4000-8000-000000000002"  # no such user: the insert must fail
+    export["folders"].append(orphan)
+    export_path.write_text(json.dumps(export), encoding="utf-8")
+    broken = work / "broken.tar.gz"
+    with tarfile.open(broken, "w:gz") as archive:
+        for item in (work / "content").iterdir():
+            archive.add(item, arcname=item.name)
+
+    def stored() -> set[str]:
+        return {str(path.relative_to(storage_root)) for path in (storage_root / "encrypted_files").rglob("*") if path.is_file()}
+
+    before = stored()
+    failed = subprocess.run([sys.executable, "-m", "app.scripts.restore_backup", str(broken), "--yes"], capture_output=True, text=True, timeout=120)
+    assert failed.returncode != 0
+    assert stored() == before
+    assert not list(storage_root.glob("*.restore_new")) and not list(storage_root.glob("*.restore_old"))
+    for wanted in (file_id, later_file_id):
+        assert device.get(f"/files/{wanted}/download").status_code == 200
+
+
+def test_restore_orders_rows_parents_first():
+    from app.scripts.restore_backup import parents_first, self_references
+
+    assert ("parent_id", "id") in self_references("folders")
+    rows = [
+        {"id": "c", "parent_id": "b"},
+        {"id": "b", "parent_id": "a"},
+        {"id": "x", "parent_id": "gone"},
+        {"id": "a", "parent_id": None},
+    ]
+    order = [row["id"] for row in parents_first(rows, [("parent_id", "id")])]
+    assert order.index("a") < order.index("b") < order.index("c")
+    assert sorted(order) == ["a", "b", "c", "x"]
+    loop = [{"id": "p", "parent_id": "q"}, {"id": "q", "parent_id": "p"}]
+    assert len(parents_first(loop, [("parent_id", "id")])) == 2
+    assert parents_first(rows, []) == rows
