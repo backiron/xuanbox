@@ -199,6 +199,19 @@ def test_logout_with_an_outdated_refresh_token_still_ends_the_session(make_user)
     assert httpx.post(f"{BASE_URL}/auth/refresh", json={"refresh_token": current["refresh_token"]}).status_code == 401
 
 
+def test_a_refresh_token_is_exchanged_once_under_parallel_requests(make_user):
+    from concurrent.futures import ThreadPoolExecutor
+
+    device = make_user("rf").another_device("tabs")
+    body = {"refresh_token": device.tokens["refresh_token"]}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        replies = list(pool.map(lambda _: httpx.post(f"{BASE_URL}/auth/refresh", json=body, timeout=30), range(8)))
+    winners = [reply.json()["data"] for reply in replies if reply.status_code == 200]
+    assert len(winners) == 1 and all(reply.status_code in (200, 401) for reply in replies), [reply.status_code for reply in replies]
+    # The one new token still works, so the tab that won is not signed out later.
+    assert httpx.post(f"{BASE_URL}/auth/refresh", json={"refresh_token": winners[0]["refresh_token"]}).status_code == 200
+
+
 def test_download_link_dies_with_the_session_that_made_it(make_user):
     device = make_user("dl")
     other = device.another_device("second")

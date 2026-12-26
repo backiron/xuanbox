@@ -32,7 +32,8 @@ export const useAuthStore = defineStore('auth', {
         this.refreshToken = localStorage.getItem('xb_refresh_token')
         this.clientType = localStorage.getItem('xb_client_type')
       } catch (error) {
-        this.logoutLocal()
+        // Only a refused sign-in ends it; a server that cannot be reached right now does not.
+        if (error?.response?.status === 401 || error?.signInEnded) this.logoutLocal()
       }
     },
     logoutLocal() {

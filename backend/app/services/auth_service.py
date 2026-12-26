@@ -243,7 +243,8 @@ async def register_open(db: AsyncSession, payload: PublicRegisterRequest, reques
 
 async def refresh(db: AsyncSession, refresh_token: str) -> TokenPair:
     token_hash = hash_token(refresh_token)
-    auth_session = await db.scalar(select(AuthSession).where(AuthSession.refresh_token_hash == token_hash))
+    # Locked, so two requests carrying the same token cannot both exchange it: the second finds it already used.
+    auth_session = await db.scalar(select(AuthSession).where(AuthSession.refresh_token_hash == token_hash).with_for_update())
     now = datetime.now(UTC)
     if (
         auth_session is None
