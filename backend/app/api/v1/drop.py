@@ -2,15 +2,17 @@ import asyncio
 import json
 from uuid import UUID
 
-from fastapi import APIRouter, Cookie, Depends, File, Query, Request, UploadFile
+from fastapi import APIRouter, Cookie, Depends, File, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_session, require_user_app
 from app.core.errors import AppError
 from app.core.http import attachment_headers
+from app.core.rate_limit import client_ip, hit
+from app.models.auth_session import AuthSession
 from app.core.responses import success_response
-from app.core.security import decode_token
+from app.core.security import decode_token, hash_token
 from app.models.user import User
 from app.schemas.transfer import TransferItemPublic, TransferSaveRequest, TransferSessionCreateRequest, TransferSessionPublic
 from app.services.transfer_service import (
@@ -25,6 +27,10 @@ from app.services.transfer_service import (
 )
 
 router = APIRouter()
+
+PUBLIC_UPLOAD_WINDOW_SECONDS = 600
+PUBLIC_UPLOADS_PER_ADDRESS = 60
+PUBLIC_UPLOADS_PER_LINK = 200
 
 
 def session_public(session, request: Request, token: str | None = None) -> dict:
@@ -72,11 +78,11 @@ async def list_session_items_endpoint(
 @router.get("/sessions/{session_id}/events")
 async def session_events_endpoint(
     session_id: UUID,
-    access_token: str | None = Query(default=None),
     xb_drop_events_token: str | None = Cookie(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> StreamingResponse:
-    token = xb_drop_events_token or access_token
+    # The token comes only from the cookie set by events-auth, never from the URL (URLs end up in logs).
+    token = xb_drop_events_token
     if not token:
         raise AppError("not_authenticated", "Authentication required", 401)
     payload = decode_token(token)
@@ -85,6 +91,10 @@ async def session_events_endpoint(
     current_user = await session.get(User, UUID(payload["sub"]))
     if current_user is None or current_user.status != "active":
         raise AppError("user_inactive", "User is inactive or does not exist", 401)
+    login_id = payload.get("session_id")
+    login = await session.get(AuthSession, UUID(login_id)) if login_id else None
+    if login is None or login.owner_id != current_user.id or not login.is_active or login.revoked_at is not None:
+        raise AppError("session_revoked", "This session has been signed out", 401)
     await get_owned_session(session, current_user, session_id)
 
     async def event_stream():
@@ -124,6 +134,7 @@ async def authorize_session_events_endpoint(
         token,
         max_age=15 * 60,
         httponly=True,
+        secure=request.headers.get("x-forwarded-proto", request.url.scheme) == "https",
         samesite="lax",
         path=f"/api/v1/drop/sessions/{session_id}/events",
     )
@@ -165,8 +176,12 @@ async def save_item_endpoint(
 @router.post("/public/{token}/upload")
 async def public_upload_endpoint(
     token: str,
+    request: Request,
     file: UploadFile = File(...),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    # Anyone holding the link can upload, so cap how fast one address and one link can fill the owner's space.
+    await hit(f"drop-public-ip:{client_ip(request) or 'unknown'}", PUBLIC_UPLOADS_PER_ADDRESS, PUBLIC_UPLOAD_WINDOW_SECONDS)
+    await hit(f"drop-public-link:{hash_token(token)[:32]}", PUBLIC_UPLOADS_PER_LINK, PUBLIC_UPLOAD_WINDOW_SECONDS)
     message = await upload_transfer_item(session, token, file)
     return success_response({"id": message["id"], "filename": message["filename"], "file_size": message["file_size"]})

@@ -47,7 +47,11 @@ def test_share_for_one_person_is_not_a_public_link(make_user):
     from app.core.config import settings
 
     with psycopg.connect(settings.sync_database_url.replace("postgresql+psycopg", "postgresql")) as connection:
-        token = connection.execute("select public_token from shares where id = %s", (share["id"],)).fetchone()[0]
+        stored = connection.execute("select public_token from shares where id = %s", (share["id"],)).fetchone()[0]
+    from app.services.encryption_service import decrypt_text
+
+    token = decrypt_text(stored, "shares.public_token")
+    assert stored.startswith("xbt1:") and token != stored
     assert httpx.get(f"{BASE_URL}/public-share/{token}").status_code == 404
     assert httpx.get(f"{BASE_URL}/public-share/{token}/download").status_code == 404
 
@@ -256,16 +260,143 @@ def test_first_owner_needs_the_setup_token(server):
 
     request = SimpleNamespace(client=SimpleNamespace(host="203.0.113.9"), headers={})
     payload = {"username": "intruder", "email": "intruder@example.com", "password": "intruder-password-1"}
-    for token in (None, "not-the-token-0123456789"):
-        with pytest.raises(AppError) as refused:
-            asyncio.run(auth_service.bootstrap_owner(EmptyDatabase(), BootstrapOwnerRequest(**payload, bootstrap_token=token), request))
-        assert refused.value.error_code == "bootstrap_token_invalid"
+
+    async def attempts() -> list[str]:
+        from app.core.redis import redis_client
+
+        codes = []
+        try:
+            for token in (None, "not-the-token-0123456789"):
+                try:
+                    await auth_service.bootstrap_owner(EmptyDatabase(), BootstrapOwnerRequest(**payload, bootstrap_token=token), request)
+                    codes.append("created")
+                except AppError as refused:
+                    codes.append(refused.error_code)
+        finally:
+            await redis_client.aclose()
+        return codes
+
+    assert asyncio.run(attempts()) == ["bootstrap_token_invalid", "bootstrap_token_invalid"]
 
 
 def test_health_reports_whether_stored_keys_open(make_user):
     upload_file(make_user("he"), b"anything")
     health = httpx.get(f"{BASE_URL}/health").json()["data"]
     assert health["encryption"] == "ok" and health["status"] == "ok"
+
+
+# ---------------------------------------------------------------- hardening, second round (2026-12)
+
+
+def database_value(sql: str, *params):
+    import psycopg
+
+    from app.core.config import settings
+
+    with psycopg.connect(settings.sync_database_url.replace("postgresql+psycopg", "postgresql")) as connection:
+        return connection.execute(sql, params).fetchone()[0]
+
+
+def test_high_sensitive_document_cannot_be_shared(make_user):
+    owner = make_user("sh")
+    early = upload_file(owner, b"shared before it became sensitive")
+    link = owner.data(owner.post("/shares", json={"target_type": "file", "target_id": early}))["public_token"]
+    assert httpx.get(f"{BASE_URL}/public-share/{link}/download").status_code == 200
+    owner.data(owner.post(f"/documents/from-file/{early}", json={"title": "Will", "security_level": "high_sensitive"}))
+    assert httpx.get(f"{BASE_URL}/public-share/{link}/download").status_code == 404
+
+    refused = owner.post("/shares", json={"target_type": "file", "target_id": early})
+    assert refused.status_code == 403 and refused.json()["error_code"] == "share_denied_for_sensitive"
+
+
+def test_link_tokens_are_stored_encrypted_and_links_still_work(make_user):
+    owner = make_user("tk")
+    file_id = upload_file(owner, b"for the link")
+    share = owner.data(owner.post("/shares", json={"target_type": "file", "target_id": file_id}))
+    stored = database_value("select public_token from shares where id = %s", share["id"])
+    assert stored.startswith("xbt1:") and share["public_token"] not in stored
+    assert httpx.get(f"{BASE_URL}/public-share/{share['public_token']}/download").content == b"for the link"
+    listed = next(item for item in owner.data(owner.get("/shares", params={"mode": "created"})) if item["id"] == share["id"])
+    assert listed["public_token"] == share["public_token"]
+
+    drop = owner.data(owner.post("/drop/sessions", json={"title": "Desk", "expires_in_minutes": 5}))
+    stored = database_value("select public_token from transfer_sessions where id = %s", drop["id"])
+    assert stored.startswith("xbt1:") and drop["token"] not in stored
+    assert next(item for item in owner.data(owner.get("/drop/sessions")) if item["id"] == drop["id"])["token"] == drop["token"]
+    upload = httpx.post(f"{BASE_URL}/drop/public/{drop['token']}/upload", files={"file": ("a.txt", b"qr", "text/plain")})
+    assert upload.status_code == 200
+
+
+def test_download_limit_holds_under_parallel_requests(make_user):
+    from concurrent.futures import ThreadPoolExecutor
+
+    owner = make_user("pl")
+    file_id = upload_file(owner, b"only once")
+    share = owner.data(owner.post("/shares", json={"target_type": "file", "target_id": file_id, "max_downloads": 1}))
+    url = f"{BASE_URL}/public-share/{share['public_token']}/download"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        codes = list(pool.map(lambda _: httpx.get(url, timeout=30).status_code, range(8)))
+    assert codes.count(200) == 1, codes
+    assert database_value("select download_count from shares where id = %s", share["id"]) == 1
+
+
+def test_public_qr_upload_is_limited_and_closed_for_disabled_owners(make_user):
+    import asyncio
+
+    owner = make_user("qr")
+    drop = owner.data(owner.post("/drop/sessions", json={"title": "Desk", "expires_in_minutes": 5}))
+    url = f"{BASE_URL}/drop/public/{drop['token']}/upload"
+    try:
+        codes = [httpx.post(url, files={"file": ("a.txt", b"x", "text/plain")}, timeout=30).status_code for _ in range(62)]
+        assert codes.count(200) <= 60 and codes[-1] == 429, codes[-5:]
+    finally:
+        async def forget():
+            from app.core.redis import redis_client
+
+            try:
+                for key in await redis_client.keys("xb:rl:drop-public-*"):
+                    await redis_client.delete(key)
+            finally:
+                await redis_client.aclose()
+
+        asyncio.run(forget())
+
+    second = owner.data(owner.post("/drop/sessions", json={"title": "Desk 2", "expires_in_minutes": 5}))
+    patched = httpx.patch(f"{BASE_URL}/admin/users/{user_id(owner)}", json={"status": "disabled"}, headers=admin_headers())
+    assert patched.status_code == 200, patched.text
+    closed = httpx.post(f"{BASE_URL}/drop/public/{second['token']}/upload", files={"file": ("a.txt", b"x", "text/plain")})
+    assert closed.status_code == 404
+
+
+def test_legacy_drop_event_stream_needs_a_live_session_and_no_url_token(make_user):
+    device = make_user("ev").another_device("tab")
+    drop = device.data(device.post("/drop/sessions", json={"title": "Desk", "expires_in_minutes": 5}))
+    url = f"{BASE_URL}/drop/sessions/{drop['id']}/events"
+    token = device.headers["Authorization"].removeprefix("Bearer ")
+    assert httpx.get(url, params={"access_token": token}).status_code == 401
+
+    cookies = {"xb_drop_events_token": token}
+    with httpx.stream("GET", url, cookies=cookies, timeout=10) as stream:
+        assert stream.status_code == 200
+    device.post("/auth/logout")
+    assert httpx.get(url, cookies=cookies).status_code == 401
+
+
+def test_rate_limits_refuse_when_counters_are_unreachable(monkeypatch):
+    import asyncio
+
+    from app.core import rate_limit
+    from app.core.errors import AppError
+
+    class Down:
+        async def get(self, *_):
+            raise ConnectionError("redis is down")
+
+    monkeypatch.setattr(rate_limit, "redis_client", Down())
+    for call in (rate_limit.guard(("login:someone", 5)), rate_limit.hit("drop-public-ip:1.2.3.4", 5, 60)):
+        with pytest.raises(AppError) as refused:
+            asyncio.run(call)
+        assert refused.value.status_code == 503
 
 
 # ---------------------------------------------------------------- backups (last: restores the database)
@@ -382,6 +513,23 @@ def test_failed_restore_leaves_database_and_files_as_they_were(make_user):
     assert not list(storage_root.glob("*.restore_new")) and not list(storage_root.glob("*.restore_old"))
     for wanted in (file_id, later_file_id):
         assert device.get(f"/files/{wanted}/download").status_code == 200
+
+
+def test_restore_upgrades_link_tokens_from_older_backups():
+    import hashlib
+
+    from app.scripts.restore_backup import from_older_layout
+    from app.services.encryption_service import decrypt_text
+
+    shares = from_older_layout("shares", [{"id": "1", "public_token": "plain-share-token"}])
+    assert shares[0]["token_hash"] == hashlib.sha256(b"plain-share-token").hexdigest()
+    assert shares[0]["public_token"].startswith("xbt1:") and decrypt_text(shares[0]["public_token"], "shares.public_token") == "plain-share-token"
+    current = [dict(shares[0])]
+    assert from_older_layout("shares", [dict(shares[0])]) == current
+
+    drops = from_older_layout("transfer_sessions", [{"id": "1", "public_token": "plain-drop"}, {"id": "2", "public_token": None}])
+    assert decrypt_text(drops[0]["public_token"], "transfer_sessions.public_token") == "plain-drop" and drops[1]["public_token"] is None
+    assert from_older_layout("notes", [{"id": "1"}]) == [{"id": "1"}]
 
 
 def test_restore_orders_rows_parents_first():

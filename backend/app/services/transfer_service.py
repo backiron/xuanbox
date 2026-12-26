@@ -70,8 +70,8 @@ async def upload_transfer_item(db: AsyncSession, token: str, upload: UploadFile)
 
     session = await get_open_session_by_token(db, token)
     owner = await db.get(User, session.owner_id)
-    if owner is None:
-        raise AppError("owner_not_found", "Transfer owner no longer exists", 404)
+    if owner is None or owner.status != "active":
+        raise AppError("drop_session_closed", "Transfer session is closed or expired", 404)
     thread = await ensure_self_thread(db, owner)
     return await send_file(db, owner, None, thread.id, upload, sender_label=f"QR · {session.title}")
 

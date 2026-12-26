@@ -2,11 +2,11 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
-from app.core.security import create_access_token, decode_token, hash_password, verify_password
+from app.core.security import create_access_token, decode_token, hash_password, hash_token, verify_password
 from app.models.album import Album
 from app.models.file_asset import FileAsset
 from app.models.photo_asset import PhotoAsset
@@ -15,7 +15,7 @@ from app.models.share import Share, ShareAccessLog
 from app.models.user import User
 from app.schemas.share import ShareCreateRequest, ShareUpdateRequest
 from app.services.file_service import decrypt_file_asset
-from app.services.vault_scope import is_vault_file, vault_photo_ids
+from app.services.vault_scope import is_reauth_file, is_vault_file, vault_photo_ids
 
 ALLOWED_TARGET_TYPES = {"file", "photo", "receipt", "document", "album"}
 ALLOWED_PERMISSIONS = {"read", "download", "upload", "comment"}
@@ -59,6 +59,29 @@ async def _is_vault_locked_target(db: AsyncSession, owner: User, target_type: st
     return False
 
 
+async def _is_reauth_target(db: AsyncSession, owner: User, target_type: str, target_id: UUID) -> bool:
+    """A "high sensitive" document opens only after the password is typed again, so it cannot be shared."""
+    if target_type in {"file", "document"}:
+        return await is_reauth_file(db, owner.id, target_id)
+    if target_type == "photo":
+        file_id = await db.scalar(select(PhotoAsset.file_id).where(PhotoAsset.id == target_id, PhotoAsset.owner_id == owner.id))
+        return file_id is not None and await is_reauth_file(db, owner.id, file_id)
+    return False
+
+
+async def _count_download(db: AsyncSession, share: Share) -> None:
+    """Take one download from the share's allowance in a single statement, so parallel requests cannot overshoot."""
+    taken = await db.scalar(
+        update(Share)
+        .where(Share.id == share.id, or_(Share.max_downloads.is_(None), Share.download_count < Share.max_downloads))
+        .values(download_count=Share.download_count + 1)
+        .returning(Share.id)
+    )
+    if taken is None:
+        await db.rollback()
+        raise AppError("share_download_limit_reached", "Share is no longer available", 403)
+
+
 async def _target_file(db: AsyncSession, share: Share) -> FileAsset:
     if share.target_type in {"file", "document"}:
         file_asset = await db.scalar(
@@ -89,7 +112,7 @@ async def _target_file(db: AsyncSession, share: Share) -> FileAsset:
 async def _shared_file(db: AsyncSession, share: Share) -> FileAsset:
     """The shared file, unless it has since been moved into the owner's vault."""
     file_asset = await _target_file(db, share)
-    if await is_vault_file(db, share.owner_id, file_asset.id):
+    if await is_vault_file(db, share.owner_id, file_asset.id) or await is_reauth_file(db, share.owner_id, file_asset.id):
         raise AppError("share_target_not_found", "Shared file is no longer available", 404)
     return file_asset
 
@@ -142,6 +165,8 @@ async def create_share(db: AsyncSession, owner: User, payload: ShareCreateReques
         raise AppError("shared_user_not_found", "Shared user not found", 404)
     if await _is_vault_locked_target(db, owner, target_type, payload.target_id):
         raise AppError("share_denied_for_vault", "Items in the vault cannot be shared", 403)
+    if await _is_reauth_target(db, owner, target_type, payload.target_id):
+        raise AppError("share_denied_for_sensitive", "Documents that need your password to open cannot be shared", 403)
     if shared_user is not None and shared_user.id == owner.id:
         raise AppError("share_with_self", "You cannot share with yourself", 400)
     expires_at = payload.expires_at
@@ -156,7 +181,8 @@ async def create_share(db: AsyncSession, owner: User, payload: ShareCreateReques
         target_type=target_type,
         target_id=payload.target_id,
         shared_with_user_id=shared_user.id if shared_user else None,
-        public_token=secrets.token_urlsafe(32),
+        public_token=(token := secrets.token_urlsafe(32)),
+        token_hash=hash_token(token),
         permission=permission,
         password_hash=hash_password(payload.password) if payload.password else None,
         max_downloads=max_downloads,
@@ -270,7 +296,7 @@ async def write_share_access_log(
 
 
 async def get_public_share(db: AsyncSession, token: str, *, action: str, ip_address: str | None, user_agent: str | None) -> Share:
-    share = await db.scalar(select(Share).where(Share.public_token == token))
+    share = await db.scalar(select(Share).where(Share.token_hash == hash_token(token)))
     # A share addressed to one person is only reachable by that person while signed in.
     if share is None or share.shared_with_user_id is not None:
         raise AppError("share_not_found", "Share not found", 404)
@@ -346,8 +372,8 @@ async def download_public_share(
     # Passwords are checked once by verify-password, which hands out a short-lived access token.
     verify_share_access_token(share, access_token)
     file_asset = await _shared_file(db, share)
+    await _count_download(db, share)
     plain_bytes = decrypt_file_asset(file_asset)
-    share.download_count += 1
     await write_share_access_log(db, share, action="share.download", success=True, ip_address=ip_address, user_agent=user_agent)
     await db.commit()
     await db.refresh(share)
@@ -362,8 +388,8 @@ async def download_received_share(db: AsyncSession, user: User, share_id: UUID, 
     if share.permission not in {"download", "read"}:
         raise AppError("share_download_denied", "This share does not allow downloads", 403)
     file_asset = await _shared_file(db, share)
+    await _count_download(db, share)
     plain_bytes = decrypt_file_asset(file_asset)
-    share.download_count += 1
     await write_share_access_log(db, share, action="share.download", success=True, ip_address=ip_address, user_agent=user_agent, actor_user_id=user.id)
     await db.commit()
     return file_asset, plain_bytes

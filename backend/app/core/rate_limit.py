@@ -42,10 +42,12 @@ def _is_private(address: str) -> bool:
 
 
 async def too_many(key: str, limit: int) -> bool:
+    """Whether the limit is reached. If the counters cannot be read, refuse: a guess limit that silently
+    stops counting whenever Redis is down is no limit."""
     try:
         value = await redis_client.get(f"xb:rl:{key}")
-    except Exception:
-        return False
+    except Exception as exc:
+        raise AppError("rate_limit_unavailable", "This action is temporarily unavailable. Try again in a moment.", 503) from exc
     return value is not None and int(value) >= limit
 
 

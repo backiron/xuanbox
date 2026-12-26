@@ -77,6 +77,32 @@ def parents_first(rows: list[dict], references: list[tuple[str, str]]) -> list[d
     return ordered
 
 
+LINK_TOKEN_PURPOSES = {"shares": "shares.public_token", "transfer_sessions": "transfer_sessions.public_token"}
+
+
+def from_older_layout(table_name: str, rows: list[dict]) -> list[dict]:
+    """Bring rows from a backup made before link tokens were encrypted (schema 0023 and earlier) up to date.
+
+    Such a backup holds share and QR-upload tokens in the clear and has no shares.token_hash.
+    """
+    purpose = LINK_TOKEN_PURPOSES.get(table_name)
+    if purpose is None:
+        return rows
+    import hashlib
+
+    from app.services.encryption_service import TEXT_PREFIX, decrypt_text, encrypt_text
+
+    for row in rows:
+        token = row.get("public_token")
+        if token is None:
+            continue
+        if table_name == "shares" and not row.get("token_hash"):
+            row["token_hash"] = hashlib.sha256(decrypt_text(token, purpose).encode("utf-8")).hexdigest()
+        if not token.startswith(TEXT_PREFIX):
+            row["public_token"] = encrypt_text(token, purpose)
+    return rows
+
+
 def restore_archive(archive_path: Path, *, storage_root: Path, yes: bool) -> None:
     if not yes:
         raise SystemExit("Refusing to restore without --yes")
@@ -131,7 +157,7 @@ def restore_archive(archive_path: Path, *, storage_root: Path, yes: bool) -> Non
                 rows = [normalize_row(row) for row in database_export.get(table, [])]
                 if not rows:
                     continue
-                rows = parents_first(rows, self_references(table))
+                rows = parents_first(from_older_layout(table, rows), self_references(table))
                 columns = list(rows[0].keys())
                 column_sql = ", ".join(f'"{column}"' for column in columns)
                 value_sql = ", ".join(f":{column}" for column in columns)
