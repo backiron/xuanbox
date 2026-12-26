@@ -561,3 +561,16 @@ def test_restore_orders_rows_parents_first():
     loop = [{"id": "p", "parent_id": "q"}, {"id": "q", "parent_id": "p"}]
     assert len(parents_first(loop, [("parent_id", "id")])) == 2
     assert parents_first(rows, []) == rows
+
+
+def test_validation_errors_do_not_echo_input_or_code_locations(server):
+    secret = "Sup3r-Secret-Value"
+    missing = httpx.post(f"{BASE_URL}/auth/login", json={"password": secret})
+    assert missing.status_code == 422
+    body = missing.json()
+    assert body["error_code"] == "validation_error" and body["message"] == "username_or_email: Field required"
+    wrong_type = httpx.post(f"{BASE_URL}/auth/login", json={"username_or_email": {"x": secret}, "password": [secret]})
+    broken = httpx.post(f"{BASE_URL}/auth/login", content=b'{"password": "' + secret.encode(), headers={"Content-Type": "application/json"})
+    for response in (missing, wrong_type, broken):
+        assert response.status_code == 422
+        assert secret not in response.text and ".py" not in response.text and "/app" not in response.text

@@ -18,6 +18,27 @@ class AppError(Exception):
         self.status_code = status_code
 
 
+def validation_message(exc: RequestValidationError) -> str:
+    """Which fields are wrong and why. Never the submitted values or where the code lives."""
+    problems = []
+    for error in exc.errors()[:20]:
+        field = ".".join(str(part) for part in error.get("loc", ()) if part not in ("body", "query", "path"))
+        reason = VALIDATION_REASONS.get(str(error.get("type", "")).split(".")[0], "Invalid value")
+        problems.append(f"{field}: {reason}" if field else reason)
+    return "; ".join(problems) or "Invalid request"
+
+
+VALIDATION_REASONS = {
+    "missing": "Field required",
+    "string_too_short": "Too short",
+    "string_too_long": "Too long",
+    "too_short": "Too short",
+    "too_long": "Too long",
+    "json_invalid": "Invalid JSON",
+    "extra_forbidden": "Unknown field",
+}
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
@@ -37,5 +58,5 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            content=error_response("validation_error", str(exc)),
+            content=error_response("validation_error", validation_message(exc)),
         )
