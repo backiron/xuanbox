@@ -159,10 +159,19 @@ def prefill_receipt_from_parse(receipt: Receipt, parsed: dict | None) -> None:
         receipt.warranty_until = _date_or_none(parsed.get("warranty_until"))
 
 
+def decode_text_file(plain_bytes: bytes) -> str:
+    """Text of an uploaded text file. Zero bytes are dropped: the database cannot store them."""
+    if plain_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = plain_bytes.decode("utf-16", "ignore")
+    else:
+        text = plain_bytes.decode("utf-8", "ignore")
+    return text.replace("\x00", "").lstrip("\ufeff").strip()
+
+
 def extract_text_from_bytes(file_asset: FileAsset, plain_bytes: bytes) -> str:
     mime_type = file_asset.mime_type or ""
     if mime_type.startswith("text/") or file_asset.file_ext in {"txt", "csv", "md"}:
-        return plain_bytes.decode("utf-8", "ignore").strip()
+        return decode_text_file(plain_bytes)
     if mime_type.startswith("image/") or file_asset.file_ext in {"jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp"}:
         try:
             with Image.open(BytesIO(plain_bytes)) as image:

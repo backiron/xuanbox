@@ -57,5 +57,5 @@ async def mark_task_completed(db: AsyncSession, task: WorkerTask) -> None:
 async def mark_task_failed(db: AsyncSession, task: WorkerTask, error_message: str) -> None:
     task.status = "failed"
     task.finished_at = datetime.now(UTC)
-    task.error_message = error_message[:2000]
+    task.error_message = error_message.replace("\x00", "")[:2000]
     await db.flush()

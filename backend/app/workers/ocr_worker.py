@@ -1,13 +1,18 @@
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.backup_task import BackupTask
+from app.models.document_intelligence import DocumentIntelligenceTask
+from app.models.ocr_task import OcrTask
+from app.models.receipt import Receipt
 from app.models.user import User
+from app.models.worker_task import WorkerTask
 from app.services.backup_service import create_backup
 from app.services.drop_service import cleanup_expired_messages
 from app.services.document_intelligence_service import DOCUMENT_EXTRACT_TASK_TYPE, process_document_extract_task
@@ -26,6 +31,7 @@ async def process_once() -> bool:
         if task is None:
             await session.commit()
             return False
+        task_id = task.id
         try:
             if task.task_type == OCR_TASK_TYPE:
                 await process_receipt_ocr_task(session, task)
@@ -39,10 +45,42 @@ async def process_once() -> bool:
                 await mark_task_failed(session, task, f"Unknown task type: {task.task_type}")
             await session.commit()
         except Exception as exc:
-            await mark_task_failed(session, task, str(exc))
+            logger.exception("Worker task failed: %s", task_id)
+            # The failed transaction also held the claim, so without this the task would be picked up again forever.
+            await session.rollback()
+            await record_task_failure(session, task_id, str(exc))
             await session.commit()
-            logger.exception("Worker task failed: %s", task.id)
         return True
+
+
+async def record_task_failure(session, task_id, message: str) -> None:
+    """Mark a task, and the record the user sees for it, as failed in a clean transaction."""
+    message = message.replace("\x00", "")
+    task = await session.get(WorkerTask, task_id, populate_existing=True)
+    if task is None:
+        return
+    now = datetime.now(UTC)
+    payload = task.payload_json or {}
+    task.attempts += 1
+    task.started_at = task.started_at or now
+    if task.task_type == OCR_TASK_TYPE and payload.get("ocr_task_id"):
+        ocr_task = await session.get(OcrTask, UUID(payload["ocr_task_id"]), populate_existing=True)
+        if ocr_task is not None:
+            ocr_task.status = "failed"
+            ocr_task.error_message = message
+            ocr_task.finished_at = now
+            receipt = await session.get(Receipt, ocr_task.receipt_id, populate_existing=True)
+            if receipt is not None:
+                receipt.ocr_status = "failed"
+    elif task.task_type == DOCUMENT_EXTRACT_TASK_TYPE and payload.get("document_intelligence_task_id"):
+        document_task = await session.get(
+            DocumentIntelligenceTask, UUID(payload["document_intelligence_task_id"]), populate_existing=True
+        )
+        if document_task is not None:
+            document_task.status = "failed"
+            document_task.error_message = message
+            document_task.finished_at = now
+    await mark_task_failed(session, task, message)
 
 
 async def run_scheduled_backup_if_due() -> None:
@@ -99,7 +137,12 @@ async def main() -> None:
     asyncio.create_task(scheduled_backup_loop())
     asyncio.create_task(drop_cleanup_loop())
     while True:
-        processed = await process_once()
+        try:
+            processed = await process_once()
+        except Exception:
+            # One bad task or a database hiccup must not stop recognition, backups and cleanup for everyone.
+            logger.exception("Worker loop error")
+            processed = False
         await asyncio.sleep(0.25 if processed else 2.0)
 
 
